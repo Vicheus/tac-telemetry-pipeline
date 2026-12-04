@@ -69,44 +69,50 @@ flowchart LR
 
 ---
 
-## Design Decisions & Rationale
+## Assumptions & Key Decisions
+
+1. **UTC Timestamping & Deterministic `event_id` at Poller:**
+   Modbus registers carry no native timestamp, so `poller` stamps UTC `observed_at` immediately upon read and derives deterministic `event_id = uuid5(device_id, observed_at)` rather than random `uuid4()`. Publish retries, DLQ replays, and post-outage dumps of the same physical reading always carry the exact same ID across Postgres, RAM, and Parquet. *(Caveat: if one edge device later emits multiple distinct stream types at the same timestamp—e.g., `meter` vs. `solar` vs. `bess`—add `stream_type` / `asset_type` to the `uuid5` seed.)*
+2. **PostgreSQL 16 Instead of TimescaleDB:**
+   Chosen to match the brief (`Docker, python, postgres`, *"Keep it simple"*) with zero extension setup. Migrating to TimescaleDB in production requires minimal changes: swap the image, include the partitioning column in the primary key (`PRIMARY KEY (event_id, observed_at)` as required by hypertables), call `create_hypertable('raw_telemetry', 'observed_at')`, and enable compression, retention policies, and Continuous Aggregates.
+3. **Rolling Per-Minute Aggregate Interpretation & Usage (`Task 2a`):**
+   Interpreted *"process the data stream for rolling per-minute aggregates"* as a live **event-time 60s sliding window (10s step)** over `power_w` and `frequency_hz` (+ `sample_count` and `warning_count`) persisted to `rolling_minute_aggregates`. At 1 device / 1 Hz, raw SQL is fast enough; we materialize this table in the stream to drive headless 24/7 threshold alerting (even when no dashboard is open) and keep 10-second live operator dashboard reads (shown in Grafana) flat as asset count and sampling rate grow.
+4. **Multi-Writer MVCC Watermark Concurrency Edge Case (Out of Scope Here):**
+   `elt-worker` tracks `raw_telemetry.ingested_at` (`DEFAULT NOW()` = Postgres transaction start time). With the single sequential `raw-db-worker` here, commits stay ordered and nothing is missed; with `N` concurrent DB writers, a slower transaction could commit an earlier `ingested_at` after the watermark passes it. Left out of scope for this single-writer setup; the production fix is a 1-line idempotent lookback overlap (`WHERE ingested_at > last_ingested_at - INTERVAL '10 seconds'`).
+5. **Broken / Malformed Edge Events:**
+   `mock-modbus-sim` generates valid readings only (`status = 1` is a normal 2% warning event, not an error). For real edge faults: TCP/Modbus read errors trigger reconnect in `poller`; short reads (`len != 5`), impossible physical values (`0 Hz`, `655.35 Hz`), naive timestamps, or malformed JSON fail Pydantic validation and route via `basic_nack(requeue=False)` → `q.telemetry.dlq` (demoed via `scripts/inject_bad_event.py`).
+6. **Stateless vs. Stateful Scaling & Write Batching:**
+   `raw-db-worker` is stateless (`N` competing replicas scale freely; at 250+ msg/s in production, switch single-row `INSERT` to micro-batched `COPY` / `executemany`). `rolling-agg-worker` holds per-device window state in RAM, so scaling beyond 1 replica requires partitioning/routing messages by `device_id`.
+7. **Two-Tier Late-Arrival Horizon:**
+   Short out-of-order bursts (`≤120s` behind event-time watermark) self-heal inside `rolling_minute_aggregates` via in-memory recompute + `UPSERT`. Longer edge outages (hours/days) skip live stream RAM and are automatically reconciled in `v_hourly_telemetry` / `v_daily_telemetry` by dirty-bucket SQL ELT.
+8. **Intentional Local Simplifications (Production Scope):**
+   `q.telemetry.dlq` stays undrained locally for direct inspection in the RabbitMQ UI (production drains to Quarantine Parquet / GCS); `parquet-worker` provides **at-least-once** durability via post-rename ACK (downstream lake queries deduplicate on `event_id`); local dev credentials/plaintext transport assume Docker isolation (production uses VPN/mTLS + Secret Manager).
+
+---
+
+## Architecture & Implementation Details
 
 ### 1. Keeping `mock-modbus-sim` Unmodified
 `mock_events_modbus.py` hardcodes `HOST = "127.0.0.1"` and spawns a demo print-client inside `main()`. Rather than forking or editing upstream code, the `Dockerfile` clones `rajat-bhardwaj/mock-modbus-sim` untouched into `/opt/mock-modbus-sim` and `docker-compose.yml` invokes `create_device()` + `StartTcpServer(..., address=("0.0.0.0", 5020))` directly so other containers can poll port `5020`.
 
 ### 2. RabbitMQ with 3-Queue Fan-Out (`telemetry.raw`)
-Instead of a single monolithic consumer writing to every sink:
-- **Stateless vs. Stateful Isolation:** `raw-db-worker` is stateless and can scale horizontally (`N` competing consumers on `q.telemetry.raw_db`), whereas `rolling-agg-worker` maintains per-device in-memory window state (scaling it round-robin on a shared queue would split samples across replicas).
-- **Blast-Radius Isolation:** A Postgres restart or a bug/redeploy in rolling aggregation never blocks Parquet archiving or raw telemetry ingestion.
-- **Shared Image:** All Python workers and the poller share one small image and `models.py` / `mq.py` contract.
+Instead of a single monolithic consumer writing to every sink, `telemetry.raw` fans out persistent JSON (`delivery_mode=2`) to three independent durable queues (`q.telemetry.raw_db`, `q.telemetry.rolling`, `q.telemetry.parquet`). A Postgres restart or a bug/redeploy in rolling aggregation never blocks Parquet archiving or raw telemetry ingestion, and all workers share one Python image and `models.py` / `mq.py` contract.
 
-### 3. Selected Inputs & Task 2a Rolling Window (`rolling-agg-worker`)
-- **Chosen inputs:** `power_w` and `frequency_hz` (plus `sample_count` and `warning_count` where `status == 1`). In energy/BESS operations, active power and grid frequency deviation from `50.0 Hz` are the primary operational and imbalance-penalty signals. All 5 raw registers (`temperature_c`, `pressure_bar`, `power_w`, `frequency_hz`, `status`) are persisted intact in `raw_telemetry` and Parquet.
-- **Sliding 60s window, 10s step (event-time driven):** Uses `max(observed_at)` rather than wall-clock `datetime.now()`, making windowing immune to queue lag and 100% deterministic in tests.
-- **120s out-of-order self-healing:** Keeps a bounded per-device RAM buffer (`120s + 60s`) keyed by `event_id`. Duplicate IDs are ignored; out-of-order bursts arriving within `120s` recompute affected 10s snapshots and `UPSERT` (`ON CONFLICT (device_id, window_end) DO UPDATE`) into `rolling_minute_aggregates`.
-- **Why materialize `rolling_minute_aggregates`?** For 1 device at 1 Hz, raw SQL is already fast; we materialize rolling minute stats in the stream to support continuous threshold alerting independent of dashboard polling, keep 10-second live app reads flat as asset count and sampling rate (e.g. 5 Hz) grow, and allow shorter raw retention in hot Postgres later.
+### 3. Task 2a Stream Processing vs. Task 2b Dirty-Bucket ELT
+- **Stream (`rolling-agg-worker`):** Uses `max(observed_at)` event-time watermarks (immune to queue lag) across `power_w` and `frequency_hz` (`avg`, `min`, `max`, `pstdev`, `max_abs_dev_50hz`), `sample_count`, and `warning_count`, with a bounded `120s + 60s` per-device RAM map. All 5 raw registers remain preserved in `raw_telemetry` and Parquet.
+- **ELT (`elt-worker`):** Dual-mode entrypoint (`--once` for `pytest`, Kubernetes `CronJob`, or Dagster `@asset`; `--interval 60` for Docker Compose). Guarded by `pg_try_advisory_xact_lock`, each run finds only dirty UTC `(device_id, hour)` and `(device_id, day)` buckets touched since `last_ingested_at`, recomputes exact stats, and `UPSERT`s `hourly_telemetry_agg` and `daily_telemetry_agg` (exposed via `v_hourly_telemetry` and `v_daily_telemetry`).
 
-### 4. Task 2b Dirty-Bucket Incremental ELT (`elt-worker`)
-- **Dual-mode entrypoint (`pipeline.elt`):** `--once` executes a single atomic pass and exits (ideal for `pytest`, Kubernetes `CronJob`, or Dagster `@asset`), while `--interval 60` runs continuously in Docker Compose so hourly and daily views stay fresh without heavy orchestrator containers.
-- **Late-event safety without full-table scans:** Guarded by a Postgres advisory lock (`pg_try_advisory_xact_lock`), each run checks `raw_telemetry WHERE ingested_at > last_ingested_at`, identifies only the touched UTC `(device_id, hour)` and `(device_id, day)` buckets by `observed_at`, recomputes exact stats (`COALESCE(STDDEV_POP(power_w), 0.0)`, `MAX(ABS(frequency_hz - 50.0))`), and `UPSERT`s `hourly_telemetry_agg` and `daily_telemetry_agg` (exposed via `v_hourly_telemetry` and `v_daily_telemetry`). Even a 2-day-old late or replayed event automatically updates its historical hour and day.
-
-### 5. DLQ vs. Transient Infrastructure Retries
+### 4. DLQ vs. Transient Infrastructure Retries
 RabbitMQ does not have native exponential backoff for unacked messages (`basic_nack(..., requeue=True)` redelivers immediately in a tight loop). We separate failure classes explicitly:
-- **Poison payloads** (malformed JSON, naive timestamp without timezone, out-of-bounds physical values such as `frequency_hz = 0.0`) → immediate `basic_nack(requeue=False)` → broker routes via `telemetry.dlx` into `q.telemetry.dlq` with `x-first-death-queue` metadata.
+- **Poison payloads** → immediate `basic_nack(requeue=False)` → `telemetry.dlx` → `q.telemetry.dlq` with `x-first-death-queue` metadata.
 - **Transient DB outages** (`OperationalError`, `InterfaceError`) → consumer holds the unacked message and retries with in-process exponential backoff (`1s → 2s → 4s → max 15s`), preventing false DLQ pollution during brief DB restarts.
-- **Production DLQ archival (Quarantine Parquet / GCS):** In this local assignment, `q.telemetry.dlq` is intentionally left undrained so dead-lettered messages and their `x-first-death-queue` headers can be inspected directly in the RabbitMQ Management UI (`:15672`). In production, RabbitMQ should never hold unbounded dead-lettered history — a dedicated DLQ archiver drains `q.telemetry.dlq` into separate Quarantine Parquet / GCS files (`archived_at_utc`, `source_queue`, `death_reason`, and raw `payload` bytes) so bad-message bursts cannot trigger broker memory/disk alarms while keeping failed records SQL-auditable and replayable.
+- **Production DLQ archival:** A dedicated DLQ archiver drains `q.telemetry.dlq` into separate Quarantine Parquet / GCS files (`archived_at_utc`, `source_queue`, `death_reason`, raw `payload` bytes) so bad-message bursts cannot trigger broker memory/disk alarms.
 - *(Note on fan-out DLQ counts: publishing 1 poison message to fan-out `telemetry.raw` delivers it to all 3 worker queues, so all 3 reject it into `q.telemetry.dlq` tagged by `x-first-death-queue`.)*
 
-### 6. Datetime Handling, Idempotency & Parquet Semantics
-- **Dual UTC timestamps:** `poller` stamps `observed_at` (UTC) immediately on Modbus read; Postgres and Parquet record `ingested_at` (UTC) at write time. Naive datetimes are rejected by Pydantic. Postgres uses `TIMESTAMPTZ` and `date_trunc(..., observed_at, 'UTC')`; Parquet uses `timestamp[us, tz=UTC]` with Hive paths `date=YYYY-MM-DD/hour=HH/`.
-- **Idempotency:**
-  - `event_id` is deterministic (`uuid5` of `device_id` + UTC `observed_at`).
-  - `raw_telemetry`: `INSERT ... ON CONFLICT DO NOTHING` (`PK event_id`, `UNIQUE (device_id, observed_at)`).
-  - `rolling_minute_aggregates` & `hourly/daily` ELT: `event_id`-deduped in RAM + `ON CONFLICT DO UPDATE`.
-  - **Parquet sink (`parquet-worker`):** Micro-batched (`60` events or `30s`, plus `SIGTERM` flush) using atomic `.tmp` → `os.replace` writes and **`basic_ack` only after rename succeeds**. Because flat Parquet files are immutable, this provides **at-least-once** durability (zero lost events); batch-level `event_id` deduplication removes in-batch duplicates, and downstream lake queries deduplicate across files on `event_id`.
-
-### 7. Structured Logging
-All services emit single-line JSON logs to `stdout` (`timestamp_utc`, `level`, `service`, `event`, `device_id`, `event_id`, `duration_ms`, `error`).
+### 5. Datetime, Idempotency, Parquet & Structured Logging
+- **Dual UTC timestamps:** `observed_at` (edge read) and `ingested_at` (DB/Parquet write). Naive datetimes are rejected by Pydantic. Postgres stores `TIMESTAMPTZ` with `date_trunc(..., observed_at, 'UTC')`; Parquet uses `timestamp[us, tz=UTC]` under `date=YYYY-MM-DD/hour=HH/`.
+- **Idempotency:** `raw_telemetry` uses `INSERT ... ON CONFLICT DO NOTHING`; `rolling_minute_aggregates` and `elt-worker` use `ON CONFLICT DO UPDATE`; `parquet-worker` micro-batches (`60` events or `30s`, plus `SIGTERM` flush) using atomic `.tmp` → `os.replace` writes and calls `basic_ack` only after rename succeeds (within-batch `event_id` dedup; at-least-once across files).
+- **Logging:** Single-line JSON logs to `stdout` (`timestamp_utc`, `level`, `service`, `event`, `device_id`, `event_id`, `duration_ms`, `error`).
 
 ---
 
