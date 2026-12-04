@@ -1,0 +1,146 @@
+x-pipeline-env: &pipeline-env
+  MODBUS_HOST: modbus-sim
+  MODBUS_PORT: "5020"
+  MODBUS_DEVICE_ID: "1"
+  POLL_INTERVAL_SECONDS: "1.0"
+  RABBITMQ_URL: amqp://telemetry:telemetry@rabbitmq:5672/
+  DATABASE_URL: postgresql://telemetry:telemetry@postgres:5432/telemetry
+  PARQUET_DIR: /app/data/parquet
+  PARQUET_BATCH_SIZE: "60"
+  PARQUET_FLUSH_SECONDS: "30"
+  ROLLING_WINDOW_SECONDS: "60"
+  ROLLING_STEP_SECONDS: "10"
+  ROLLING_BUFFER_SECONDS: "120"
+  ELT_INTERVAL_SECONDS: "60"
+
+services:
+  modbus-sim:
+    build: .
+    command:
+      - python
+      - -c
+      - "import sys; sys.path.insert(0, '/opt/mock-modbus-sim'); import mock_events_modbus as m; m.StartTcpServer(context=m.create_device(), address=('0.0.0.0', 5020))"
+    ports:
+      - "5020:5020"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s = socket.create_connection(('127.0.0.1', 5020), timeout=2); s.close()"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: telemetry
+      RABBITMQ_DEFAULT_PASS: telemetry
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: telemetry
+      POSTGRES_DB: telemetry
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry -d telemetry"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  poller:
+    build: .
+    command: ["python", "-m", "pipeline.poller"]
+    environment: *pipeline-env
+    depends_on:
+      modbus-sim:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  raw-db-worker:
+    build: .
+    command: ["python", "-m", "pipeline.raw_db_worker"]
+    environment: *pipeline-env
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  rolling-agg-worker:
+    build: .
+    command: ["python", "-m", "pipeline.rolling_agg_worker"]
+    environment: *pipeline-env
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  parquet-worker:
+    build: .
+    command: ["python", "-m", "pipeline.parquet_worker"]
+    environment: *pipeline-env
+    volumes:
+      - ./data/parquet:/app/data/parquet
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  elt-worker:
+    build: .
+    command: ["python", "-m", "pipeline.elt", "--interval", "60"]
+    environment: *pipeline-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.4.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/telemetry-overview.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  pg_data:

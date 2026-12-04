@@ -1,0 +1,276 @@
+{
+  "uid": "telemetry-overview",
+  "title": "Real-Time Telemetry Pipeline Overview",
+  "tags": ["telemetry", "modbus", "postgres"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "editable": true,
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Live Rolling 60s Stream (rolling_minute_aggregates)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Latest Rolling Avg Power (W)",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, ROUND(power_avg_w::numeric, 1) AS \"Avg Power (W)\" FROM rolling_minute_aggregates ORDER BY window_end DESC LIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Latest Max Freq Dev from 50 Hz",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, ROUND(frequency_max_dev_hz::numeric, 4) AS \"Max Dev (Hz)\" FROM rolling_minute_aggregates ORDER BY window_end DESC LIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "hertz",
+          "decimals": 4
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Latest 60s Sample Count",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, sample_count AS \"Samples\" FROM rolling_minute_aggregates ORDER BY window_end DESC LIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "decimals": 0 },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Latest 60s Warning Count",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, warning_count AS \"Warnings\" FROM rolling_minute_aggregates ORDER BY window_end DESC LIMIT 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 3 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Rolling 60s Power (avg / min / max W)",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, power_avg_w AS \"Avg (W)\", power_min_w AS \"Min (W)\", power_max_w AS \"Max (W)\" FROM rolling_minute_aggregates WHERE $__timeFilter(window_end) ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "watt" },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Rolling 60s Frequency (avg / min / max Hz)",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, frequency_avg_hz AS \"Avg (Hz)\", frequency_min_hz AS \"Min (Hz)\", frequency_max_hz AS \"Max (Hz)\" FROM rolling_minute_aggregates WHERE $__timeFilter(window_end) ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "hertz", "decimals": 3 },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Rolling 60s Max Freq Deviation from 50 Hz",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT window_end AS time, frequency_max_dev_hz AS \"Max Dev from 50Hz (Hz)\" FROM rolling_minute_aggregates WHERE $__timeFilter(window_end) ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "hertz", "decimals": 4 },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      }
+    },
+    {
+      "id": 9,
+      "type": "row",
+      "title": "Hourly ELT Aggregations (v_hourly_telemetry)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 13 },
+      "collapsed": false
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Hourly Power Avg / Min / Max (Last 24h UTC)",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 8, "w": 10, "x": 0, "y": 14 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT bucket_start AS time, power_avg_w AS \"Avg (W)\", power_min_w AS \"Min (W)\", power_max_w AS \"Max (W)\" FROM v_hourly_telemetry WHERE bucket_start >= NOW() - INTERVAL '24 hours' ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "custom": { "drawStyle": "bars", "fillOpacity": 55, "barAlignment": 0 }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" }
+      }
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "title": "Hourly Telemetry Summary (v_hourly_telemetry)",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 8, "w": 14, "x": 10, "y": 14 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT bucket_start AS hour_utc, device_id, sample_count, warning_count, ROUND(power_avg_w::numeric, 1) AS power_avg_w, ROUND(power_min_w::numeric, 1) AS power_min_w, ROUND(power_max_w::numeric, 1) AS power_max_w, ROUND(frequency_avg_hz::numeric, 4) AS freq_avg_hz, ROUND(frequency_max_dev_hz::numeric, 4) AS freq_max_dev_hz FROM v_hourly_telemetry ORDER BY bucket_start DESC LIMIT 24"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 12,
+      "type": "row",
+      "title": "Daily ELT Aggregations (v_daily_telemetry)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "collapsed": false
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "Daily Telemetry Summary (v_daily_telemetry)",
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "telemetry-postgres" },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 23 },
+      "targets": [
+        {
+          "refId": "A",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT bucket_start::date AS utc_date, device_id, sample_count, warning_count, ROUND(power_avg_w::numeric, 1) AS power_avg_w, ROUND(power_min_w::numeric, 1) AS power_min_w, ROUND(power_max_w::numeric, 1) AS power_max_w, ROUND(power_std_w::numeric, 1) AS power_std_w, ROUND(frequency_avg_hz::numeric, 4) AS freq_avg_hz, ROUND(frequency_max_dev_hz::numeric, 4) AS freq_max_dev_hz FROM v_daily_telemetry ORDER BY bucket_start DESC LIMIT 30"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    }
+  ]
+}
